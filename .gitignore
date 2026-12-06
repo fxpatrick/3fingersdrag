@@ -1,0 +1,10 @@
+# Per-user files created next to the exe at runtime
+bin/*.ini
+bin/*.curve
+bin/*.log
+
+# Build intermediates
+*.obj
+*.o
+*.pdb
+*.ilk
