@@ -3,12 +3,14 @@
 A small native app that gives a Windows 11 Precision Touchpad macOS-style three-finger drag.
 
 - Put three fingers down and move them: the primary button is pressed and whatever is under the cursor gets dragged.
-- Lift your fingers and the item stays held (drag lock, like macOS "three-finger drag with drag lock"). Then:
-  - tap once (or click) to drop it,
-  - move it precisely with one finger,
-  - or put three fingers back to keep dragging.
-- With `drop_on=lift`, the item drops instead after a short pause (400 ms by default), and putting three fingers back during the pause continues the drag.
-- A three-finger tap or a three-finger touch without movement does nothing.
+- Or use one finger: tap, touch again at once (within 0.25 s), and move. Windows' own tap-and-drag option must be off.
+- Turn each gesture on or off in the tray menu: **Drag with 3 fingers** and **Drag with 1 finger**.
+- Lift your fingers and the item stays held (default `drop_on=hybrid`). Then:
+  - tap once (or click) to drop it at once,
+  - or do nothing: it drops by itself after 400 ms with no finger on the touchpad,
+  - or touch again within that time to keep holding: move it precisely with one finger, or put three fingers back to keep dragging.
+- `drop_on=tap` keeps holding until you tap, with no time limit. `drop_on=lift` drops after the pause, and only three fingers back in time continue the drag.
+- With the very small default `start_threshold_mm`, a three-finger tap usually acts as a normal click. Use about 0.1 to prevent this.
 
 ## One-time setup (required)
 
@@ -31,10 +33,12 @@ To drag inside apps that run as administrator, ThreeFingerDrag must also run as 
 
 | key | default | meaning |
 |---|---|---|
+| `three_finger_drag` | 1 | 1 = moving three fingers starts a drag |
+| `one_finger_drag` | 1 | 1 = tap, then touch again and move one finger starts a drag |
 | `speed_scale` | 1.0 | drag speed relative to your normal touchpad cursor speed (1.2 = 20% faster) |
 | `start_threshold_mm` | 0.01 | distance three fingers must move before the drag starts |
-| `drop_on` | tap | `tap` = drag lock, tap to drop; `lift` = drop after lifting your fingers |
-| `release_delay_ms` | 400 | with `drop_on=lift`: pause after lifting before the drop (0 = drop immediately) |
+| `drop_on` | hybrid | `hybrid` = tap to drop, or it drops by itself after the delay; `tap` = hold until you tap; `lift` = drop after lifting your fingers |
+| `release_delay_ms` | 400 | with `hybrid` or `lift`: time with no finger on the touchpad before the drop |
 
 ## Drag speed matches your touchpad
 

@@ -67,8 +67,11 @@ struct Settings {
     float startThreshold;  // mm of 3-finger travel before the drag (button down) begins
     UINT  releaseDelayMs;  // grace period after lifting fingers before the button is released
     bool  dropOnTap;       // drag lock: keep holding after lifting; a tap drops the item
+    bool  lockTimeout;     // hybrid: in drag lock, also drop after releaseDelayMs with no finger down
+    bool  threeFinger;     // gesture: move three fingers to drag
+    bool  oneFinger;       // gesture: tap, then touch again and move one finger to drag
 };
-static Settings g_cfg = { 1.0f, 0.01f, 400, true };
+static Settings g_cfg = { 1.0f, 0.01f, 400, true, true, true, true };
 static bool g_enabled = true;
 static wchar_t g_iniPath[MAX_PATH];
 static wchar_t g_curvePath[MAX_PATH];
@@ -87,18 +90,26 @@ static void LoadSettings() {
         const char* text =
             "; ThreeFingerDrag settings. Use the tray menu > Reload settings after editing.\r\n"
             "[drag]\r\n"
+            "; Which gestures start a drag (1 = on, 0 = off). Also in the tray menu.\r\n"
+            ";   three_finger_drag = move three fingers.\r\n"
+            ";   one_finger_drag   = tap, then touch again at once and move one finger.\r\n"
+            ";                       Needs the Windows tap-and-drag option to be off.\r\n"
+            "three_finger_drag=1\r\n"
+            "one_finger_drag=1\r\n"
             "; Drag speed relative to your normal touchpad cursor speed (Windows touchpad\r\n"
             "; sensitivity). 1.0 = identical, 1.2 = 20% faster, 0.8 = 20% slower.\r\n"
             "speed_scale=1.0\r\n"
             "; Finger travel (mm) with three fingers before the drag starts.\r\n"
             "start_threshold_mm=0.01\r\n"
             "; How a drag ends:\r\n"
-            ";   tap  = drag lock: the item stays held after lifting your fingers. Move it\r\n"
-            ";          precisely with one finger or continue with three; tap once to drop.\r\n"
-            ";   lift = the item drops release_delay_ms after lifting your fingers.\r\n"
-            "drop_on=tap\r\n"
-            "; Delay (ms) after lifting before the drop when drop_on=lift. Put three fingers\r\n"
-            "; back within this time to continue dragging. 0 = drop immediately.\r\n"
+            ";   hybrid = tap once to drop at once, OR lift all fingers and wait\r\n"
+            ";            release_delay_ms: it drops by itself. Touching again within\r\n"
+            ";            that time keeps holding (move with one finger, or three).\r\n"
+            ";   tap    = drag lock: the item stays held until you tap once.\r\n"
+            ";   lift   = the item drops release_delay_ms after lifting; only three\r\n"
+            ";            fingers back in time continue the drag.\r\n"
+            "drop_on=hybrid\r\n"
+            "; Delay (ms) with no finger on the touchpad before the drop (hybrid, lift).\r\n"
             "release_delay_ms=400\r\n";
         HANDLE f = CreateFileW(g_iniPath, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
@@ -112,10 +123,17 @@ static void LoadSettings() {
     wchar_t mode[16];
     GetPrivateProfileStringW(L"drag", L"drop_on", L"", mode, 16, g_iniPath);
     if (!mode[0]) { // older settings file: add the option so it is visible
-        WritePrivateProfileStringW(L"drag", L"drop_on", L"tap", g_iniPath);
-        wcscpy_s(mode, L"tap");
+        WritePrivateProfileStringW(L"drag", L"drop_on", L"hybrid", g_iniPath);
+        wcscpy_s(mode, L"hybrid");
     }
-    g_cfg.dropOnTap = _wcsicmp(mode, L"lift") != 0;
+    g_cfg.dropOnTap   = _wcsicmp(mode, L"lift") != 0;   // tap and hybrid both use drag lock
+    g_cfg.lockTimeout = _wcsicmp(mode, L"hybrid") == 0;
+    g_cfg.threeFinger = GetPrivateProfileIntW(L"drag", L"three_finger_drag", 1, g_iniPath) != 0;
+    g_cfg.oneFinger   = GetPrivateProfileIntW(L"drag", L"one_finger_drag", 1, g_iniPath) != 0;
+}
+
+static void SaveSwitch(const wchar_t* key, bool on) {
+    WritePrivateProfileStringW(L"drag", key, on ? L"1" : L"0", g_iniPath);
 }
 
 // ---------------------------------------------------------------------------
@@ -364,6 +382,19 @@ static void SyncCursor() {
     g_speedEma = 0;
 }
 
+// Absolute move over the virtual desktop. ceil() guarantees Windows maps back to pt exactly.
+static void MoveCursorTo(POINT pt) {
+    LONG vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    LONG vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = (LONG)(((LONGLONG)(pt.x - vx) * 65536 + vw - 1) / vw);
+    in.mi.dy = (LONG)(((LONGLONG)(pt.y - vy) * 65536 + vh - 1) / vh);
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    in.mi.dwExtraInfo = INJECT_TAG;
+    if (!SendInput(1, &in, sizeof in)) LOG("move FAILED err=%lu (blocked, e.g. admin window)", GetLastError());
+}
+
 static void SendMove(float dxMm, float dyMm, float dt) {
     // dt comes from the touchpad's own scan timestamps, so the instantaneous speed is
     // accurate and needs no smoothing (smoothing would make the cursor trail when speeding up).
@@ -387,23 +418,14 @@ static void SendMove(float dxMm, float dyMm, float dt) {
     }
     if (pt.x == g_sentX && pt.y == g_sentY) return;
     g_sentX = pt.x; g_sentY = pt.y;
-
-    // Absolute move over the virtual desktop. ceil() guarantees Windows maps back to pt exactly.
-    LONG vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    LONG vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    INPUT in = {};
-    in.type = INPUT_MOUSE;
-    in.mi.dx = (LONG)(((LONGLONG)(pt.x - vx) * 65536 + vw - 1) / vw);
-    in.mi.dy = (LONG)(((LONGLONG)(pt.y - vy) * 65536 + vh - 1) / vh);
-    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    in.mi.dwExtraInfo = INJECT_TAG;
-    if (!SendInput(1, &in, sizeof in)) LOG("move FAILED err=%lu (blocked, e.g. admin window)", GetLastError());
+    MoveCursorTo(pt);
 }
 
 // ---------------------------------------------------------------------------
 // Gesture state machine
 // ---------------------------------------------------------------------------
-enum State { IDLE, ARMED, DRAGGING, RELEASING, LOCKED };
+enum State { IDLE, ARMED, DRAGGING, RELEASING, LOCKED,
+             TAPDRAG }; // one-finger drag: we hold the button, Windows moves the cursor
 static State g_state = IDLE;
 static HWND  g_hwnd;
 static const UINT_PTR RELEASE_TIMER = 1, SAVE_TIMER = 2;
@@ -489,12 +511,14 @@ static void RemoveHook() {
     PostThreadMessageW(g_hookThreadId, WM_HOOK_REMOVE, 0, 0);
 }
 
-static bool ReadWindowsTapsEnabled() {
+static bool ReadTouchpadSwitch(const wchar_t* name) { // Windows touchpad option, on by default
     DWORD v = 1, sz = sizeof v;
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad",
-                 L"TapsEnabled", RRF_RT_REG_DWORD, nullptr, &v, &sz);
+                 name, RRF_RT_REG_DWORD, nullptr, &v, &sz);
     return v != 0;
 }
+static bool ReadWindowsTapsEnabled() { return ReadTouchpadSwitch(L"TapsEnabled"); }
+static bool ReadWindowsTapAndDrag()  { return ReadTouchpadSwitch(L"TapAndDrag"); }
 
 static Contact g_prev[MAX_CONTACTS];
 static int     g_prevN = 0;
@@ -511,9 +535,99 @@ static LARGE_INTEGER g_lastT;
 static void EndDrag() {
     if (g_state != IDLE) LOG("end drag (from state %d)", (int)g_state);
     KillTimer(g_hwnd, RELEASE_TIMER);
-    if (g_state == DRAGGING || g_state == RELEASING || g_state == LOCKED) SendButton(false);
+    if (g_state == DRAGGING || g_state == RELEASING || g_state == LOCKED || g_state == TAPDRAG) SendButton(false);
     g_state = IDLE;
     RemoveHook();
+}
+
+// Hybrid mode: start (or restart) the auto-drop countdown for a held item.
+static void StartLockTimeout() {
+    if (g_cfg.lockTimeout)
+        SetTimer(g_hwnd, RELEASE_TIMER, g_cfg.releaseDelayMs ? g_cfg.releaseDelayMs : 1, nullptr);
+}
+
+// The fingers that moved the item were lifted: hold it, count down, or drop it.
+static void FingersLifted(int fingers) {
+    if (g_cfg.dropOnTap) {
+        // Drag lock: keep holding. Tap/click drops; one finger moves the held item
+        // precisely (Windows moves the cursor); three fingers continue the drag.
+        g_state = LOCKED;
+        g_lockSawZero = fingers == 0;
+        g_tapT0 = 0;
+        InstallHook();
+        if (fingers == 0) StartLockTimeout();
+    } else if (g_cfg.releaseDelayMs == 0) {
+        EndDrag();
+    } else {
+        g_state = RELEASING;
+        SetTimer(g_hwnd, RELEASE_TIMER, g_cfg.releaseDelayMs, nullptr);
+    }
+}
+
+// ---- One-finger tap-and-drag: tap, touch again at once, move ---------------------------
+// Windows moves the cursor for the one finger; we only press and hold the button. Windows has
+// already sent the tap as a click, so a second press on the same spot would be a double-click
+// (which opens files and maximizes windows). We therefore wait until the cursor has left the
+// double-click area and press just outside it, a few pixels from where you tapped.
+static const float TAP_MAX_SEC = 0.3f, TAP_MAX_MM = 1.0f; // what counts as the first tap
+static const float TAP_GAP_SEC = 0.25f;                   // max time between the tap and the next touch
+static bool     g_touching = false;    // a touch is in progress (tracked while IDLE)
+static bool     g_afterTap = false;    // this touch came right after a tap: it may become a drag
+static LONGLONG g_touchT0 = 0, g_lastTapT = 0;
+static float    g_touchMove = 0;
+static int      g_touchMaxFingers = 0;
+static POINT    g_touchPt, g_lastTapPt;
+
+static void ResetTapTracking() { g_touching = g_afterTap = false; g_lastTapT = 0; }
+
+// Called for every frame while IDLE. Returns true when a one-finger drag has started.
+static bool TrackTapDrag(int fingers, float dx, float dy, LONGLONG now) {
+    const float qpf = (float)g_qpf.QuadPart;
+    if (fingers == 0) {
+        if (!g_touching) return false;
+        g_touching = g_afterTap = false;
+        g_lastTapT = 0;
+        POINT p; GetCursorPos(&p);
+        // The cursor must not have moved: a short nudge of the cursor is not a tap.
+        if (g_touchMaxFingers == 1 && (float)(now - g_touchT0) / qpf < TAP_MAX_SEC && g_touchMove < TAP_MAX_MM &&
+            labs(p.x - g_touchPt.x) <= 2 && labs(p.y - g_touchPt.y) <= 2) {
+            g_lastTapT = now; g_lastTapPt = p;
+        }
+        return false;
+    }
+    if (!g_touching) {
+        g_touching = true;
+        g_afterTap = g_lastTapT && (float)(now - g_lastTapT) / qpf < TAP_GAP_SEC;
+        g_touchT0 = now; g_touchMove = 0; g_touchMaxFingers = 0;
+        GetCursorPos(&g_touchPt);
+    }
+    g_touchMove += sqrtf(dx * dx + dy * dy);
+    if (fingers > g_touchMaxFingers) g_touchMaxFingers = fingers;
+    if (!g_afterTap) return false;
+    if (fingers != 1) { g_afterTap = false; return false; }
+
+    POINT p; GetCursorPos(&p);
+    float cx = (float)(p.x - g_lastTapPt.x), cy = (float)(p.y - g_lastTapPt.y);
+    float dist = sqrtf(cx * cx + cy * cy);
+    int bw = GetSystemMetrics(SM_CXDOUBLECLK), bh = GetSystemMetrics(SM_CYDOUBLECLK);
+    int half = (bw > bh ? bw : bh) / 2;
+    float r = half * 1.5f + 2.0f;      // outside the double-click area in every direction
+    if (dist < r) return false;
+
+    g_afterTap = false;
+    bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    if (GetAsyncKeyState(swapped ? VK_RBUTTON : VK_LBUTTON) & 0x8000) return false; // physical click-drag
+    if (ReadWindowsTapAndDrag()) {     // Windows does this gesture itself: do not fight it
+        LOG("one-finger drag skipped: Windows tap-and-drag is on");
+        return false;
+    }
+    POINT press = { g_lastTapPt.x + lroundf(cx * r / dist), g_lastTapPt.y + lroundf(cy * r / dist) };
+    LOG("one-finger drag: press at %ld,%ld (tap was at %ld,%ld)", press.x, press.y, g_lastTapPt.x, g_lastTapPt.y);
+    g_winTaps = ReadWindowsTapsEnabled();
+    MoveCursorTo(press);
+    SendButton(true);
+    MoveCursorTo(p);
+    return true;
 }
 
 static void ProcessFrame(const Device* d, const Contact* c, int n) {
@@ -549,7 +663,7 @@ static void ProcessFrame(const Device* d, const Contact* c, int n) {
 
     if (!g_enabled) { if (g_state != IDLE) EndDrag(); return; }
 
-    static const char* const kState[] = { "IDLE", "ARMED", "DRAG", "RELEASING", "LOCKED" };
+    static const char* const kState[] = { "IDLE", "ARMED", "DRAG", "RELEASING", "LOCKED", "TAPDRAG" };
     State before = g_state;
     if (g_log != INVALID_HANDLE_VALUE) {
         char ids[160]; int p = 0;
@@ -563,7 +677,23 @@ static void ProcessFrame(const Device* d, const Contact* c, int n) {
 
     switch (g_state) {
     case IDLE:
-        if (fingers == 3) { g_state = ARMED; g_armDx = g_armDy = 0; g_armGlitch = 0; g_armT0 = now.QuadPart; }
+        if (fingers == 3 && g_cfg.threeFinger) {
+            g_state = ARMED; g_armDx = g_armDy = 0; g_armGlitch = 0; g_armT0 = now.QuadPart;
+            ResetTapTracking();
+        } else if (g_cfg.oneFinger && TrackTapDrag(fingers, dx, dy, now.QuadPart)) {
+            g_state = TAPDRAG;
+            ResetTapTracking();
+        }
+        break;
+
+    case TAPDRAG:
+        if (fingers == 0) {
+            FingersLifted(0);
+        } else if (fingers == 3 && g_cfg.threeFinger) { // three fingers take over the same drag
+            SyncCursor();
+            g_dragTravel = 1.0f;         // a real drag already: never treat it as a stray tap
+            g_state = DRAGGING;
+        }
         break;
 
     case ARMED:
@@ -598,32 +728,27 @@ static void ProcessFrame(const Device* d, const Contact* c, int n) {
             // turns into a press): release right away instead of locking an item in drag lock.
             LOG("tiny accidental drag (%.2f mm): releasing", g_dragTravel);
             EndDrag();
-        } else if (g_cfg.dropOnTap) {
-            // Drag lock: keep holding. Tap/click drops; one finger moves the held item
-            // precisely (Windows moves the cursor); three fingers continue the drag.
-            g_state = LOCKED;
-            g_lockSawZero = fingers == 0;
-            g_tapT0 = 0;
-            InstallHook();
         } else {
-            if (g_cfg.releaseDelayMs == 0) { EndDrag(); break; }
-            g_state = RELEASING;
-            SetTimer(g_hwnd, RELEASE_TIMER, g_cfg.releaseDelayMs, nullptr);
+            FingersLifted(fingers);
         }
         break;
 
     case RELEASING:
-        if (fingers == 3) {              // three fingers back in time: continue the same drag
+        if (fingers == 3 && g_cfg.threeFinger) { // three fingers back in time: continue the same drag
             KillTimer(g_hwnd, RELEASE_TIMER);
             SyncCursor();                // cursor may have been moved meanwhile
+            g_dragTravel = 1.0f;         // a real drag already (it may have started with one finger)
             g_state = DRAGGING;
         }
         break;
 
     case LOCKED:
-        if (fingers == 3) {              // three fingers again: we move the held item
+        // Hybrid: the auto-drop countdown runs only while no finger touches the pad.
+        if (fingers > 0) KillTimer(g_hwnd, RELEASE_TIMER);
+        if (fingers == 3 && g_cfg.threeFinger) { // three fingers again: we move the held item
             RemoveHook();                // keep the movement path hook-free
             SyncCursor();
+            g_dragTravel = 1.0f;         // a real drag already (it may have started with one finger)
             g_state = DRAGGING;
             break;
         }
@@ -649,6 +774,7 @@ static void ProcessFrame(const Device* d, const Contact* c, int n) {
             }
             g_lockSawZero = true;
             g_tapT0 = 0;
+            StartLockTimeout();          // hybrid: drop by itself if nothing touches again
         } else if (g_lockSawZero) {      // ignore fingers still lingering from the drag itself
             if (!g_tapT0) { g_tapT0 = now.QuadPart; g_tapMove = 0; g_tapMaxFingers = 0; }
             g_tapMove += sqrtf(dx * dx + dy * dy);
@@ -738,7 +864,8 @@ static void OnRawInput(HRAWINPUT hri) {
 // ---------------------------------------------------------------------------
 // Tray icon / autostart
 // ---------------------------------------------------------------------------
-enum { WM_TRAY = WM_APP + 1, ID_ENABLE = 100, ID_AUTOSTART, ID_SETTINGS, ID_RELOAD, ID_RELEARN, ID_LOG, ID_EXIT };
+enum { WM_TRAY = WM_APP + 1, ID_ENABLE = 100, ID_AUTOSTART, ID_SETTINGS, ID_RELOAD, ID_RELEARN, ID_LOG, ID_EXIT,
+       ID_THREE, ID_ONE };
 
 static void ToggleLog() {
     if (g_log != INVALID_HANDLE_VALUE) {
@@ -800,6 +927,11 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), ID_ENABLE, L"Enabled");
     AppendMenuW(m, MF_STRING | (IsAutostart() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_cfg.threeFinger ? MF_CHECKED : 0), ID_THREE, L"Drag with 3 fingers");
+    AppendMenuW(m, MF_STRING | (g_cfg.oneFinger ? MF_CHECKED : 0), ID_ONE,
+                ReadWindowsTapAndDrag() ? L"Drag with 1 finger (first turn off tap-and-drag in Windows)"
+                                        : L"Drag with 1 finger (tap, then touch and move)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Edit settings...");
     AppendMenuW(m, MF_STRING, ID_RELOAD, L"Reload settings");
     AppendMenuW(m, MF_STRING, ID_RELEARN, L"Re-learn touchpad speed");
@@ -819,7 +951,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         OnRawInput((HRAWINPUT)lp);
         return DefWindowProcW(hwnd, msg, wp, lp); // required for RIM_INPUT cleanup
     case WM_TIMER:
-        if (wp == RELEASE_TIMER) { KillTimer(hwnd, RELEASE_TIMER); if (g_state == RELEASING) EndDrag(); }
+        if (wp == RELEASE_TIMER) {
+            KillTimer(hwnd, RELEASE_TIMER);
+            if (g_state == RELEASING || g_state == LOCKED) { LOG("no touch for %u ms: dropping", g_cfg.releaseDelayMs); EndDrag(); }
+        }
         else if (wp == SAVE_TIMER) SaveCurve();
         else if (wp == SWALLOW_TIMER) {  // Windows' tap click never came (or was eaten): stop hooking
             KillTimer(hwnd, SWALLOW_TIMER);
@@ -846,6 +981,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_SETTINGS:  LoadSettings(); ShellExecuteW(nullptr, L"open", L"notepad.exe", g_iniPath, nullptr, SW_SHOWNORMAL); break;
         case ID_RELOAD:    LoadSettings(); break;
         case ID_RELEARN:   ResetCurve(ReadTouchpadSensitivity()); SaveCurve(); break;
+        case ID_THREE:     EndDrag(); SaveSwitch(L"three_finger_drag", g_cfg.threeFinger = !g_cfg.threeFinger); break;
+        case ID_ONE:       EndDrag(); ResetTapTracking(); SaveSwitch(L"one_finger_drag", g_cfg.oneFinger = !g_cfg.oneFinger); break;
         case ID_LOG:       ToggleLog(); break;
         case ID_EXIT:      DestroyWindow(hwnd); break;
         }
